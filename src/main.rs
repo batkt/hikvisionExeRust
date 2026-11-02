@@ -17,9 +17,12 @@ use windows_service::{
 
 mod api;
 mod config;
+pub mod image_store;
 mod isapi;
 mod led_isapi;
 mod led_sdk;
+pub mod log_buffer;
+pub mod notifier;
 mod plate_listener;
 mod plate_service;
 
@@ -27,7 +30,7 @@ const SERVICE_NAME:    &str = "zevHikvision";
 const SERVICE_DISPLAY: &str = "zevHikvision";
 const SERVICE_DESC:    &str = "Parkease hikvision";
 
-// ── Windows Service boilerplate ───────────────────────────────────────────────
+// ── Windows Service boilerplate ──
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -43,6 +46,7 @@ fn run_service(_args: Vec<OsString>) -> Result<()> {
     let event_handler = move |control: ServiceControl| -> ServiceControlHandlerResult {
         match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {
+                info!("Stop control received");
                 let _ = stop_tx.send(());
                 ServiceControlHandlerResult::NoError
             }
@@ -91,7 +95,7 @@ fn run_service(_args: Vec<OsString>) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("Tokio runtime үүсгэхэд алдаа");
+        .expect("Tokio runtime uusgej chadsangui");
 
     rt.block_on(async {
         tokio::select! {
@@ -115,21 +119,21 @@ fn run_service(_args: Vec<OsString>) -> Result<()> {
     Ok(())
 }
 
-// ── Main application logic ────────────────────────────────────────────────────
+// ── Main application logic ──
 
 async fn run_app(cfg: config::Config) -> Result<()> {
-    info!("Hikvision Service эхэлж байна...");
-    info!("{} камер тохируулагдсан", cfg.cameras.len());
+    info!("Hikvision Service ehlej baina...");
+    info!("{} camera tohirlogdson", cfg.cameras.len());
 
     led_isapi::set_scroll_chars(cfg.sambar_scroll_chars);
+    image_store::start_retention_cleaner(Some(3));
 
     let (tx, rx) = mpsc::channel::<plate_service::PlateEvent>(200);
 
     for camera in cfg.cameras.clone() {
         let tx2 = tx.clone();
-        // Per-camera barilgiin_id overrides the global one
         let bid = camera.barilgiin_id.clone().or(cfg.barilgiin_id.clone());
-        info!("Камер {} ({})", camera.ip, camera.role.as_deref().unwrap_or("-"));
+        info!("Camera {} ({})", camera.ip, camera.role.as_deref().unwrap_or("-"));
         if camera.led_isapi && camera.led_ip.is_none() {
             tokio::spawn(led_isapi::apply_idle(camera.clone(), cfg.sambar_idle.clone()));
         }
@@ -147,14 +151,24 @@ async fn run_app(cfg: config::Config) -> Result<()> {
     let port = cfg.api_port;
     let router = api::build_router(cfg);
     let addr = format!("0.0.0.0:{}", port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    info!("API сервер: http://{}", addr);
-    axum::serve(listener, router).await?;
+    
+    match tokio::net::TcpListener::bind(&addr).await {
+        Ok(listener) => {
+            info!("API server listening on http://{}", addr);
+            if let Err(e) = axum::serve(listener, router).await {
+                error!("API server error: {}", e);
+            }
+        }
+        Err(e) => {
+            error!("Cannot bind API port {}: {}. API server disabled, service continuing.", port, e);
+            std::future::pending::<()>().await;
+        }
+    }
 
     Ok(())
 }
 
-// ── Entry point ───────────────────────────────────────────────────────────────
+// ── Entry point ──
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -164,7 +178,7 @@ fn main() {
         Some("run")       => run_interactive(),
         _ => {
             service_dispatcher::start(SERVICE_NAME, ffi_service_main)
-                .expect("Service dispatcher failed — run as Windows service or use 'run'");
+                .expect("Service dispatcher failed - run as Windows service or use 'run'");
         }
     }
 }
@@ -186,15 +200,15 @@ fn run_interactive() {
         });
 }
 
-// ── Service install / uninstall ───────────────────────────────────────────────
+// ── Service install / uninstall ──
 
 fn install_service() {
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
-    ).expect("SCM нээхэд алдаа — Administrator эрхтэй ажиллуулна уу");
+    ).expect("SCM handah bolomjgui - Administrator erh shaardlagatai");
 
-    let exe = std::env::current_exe().expect("Exe замыг авч чадсангүй");
+    let exe = std::env::current_exe().expect("Exe zam todorhoiloh bolomjgui");
     let info = ServiceInfo {
         name:             OsString::from(SERVICE_NAME),
         display_name:     OsString::from(SERVICE_DISPLAY),
@@ -211,28 +225,28 @@ fn install_service() {
     match manager.create_service(&info, ServiceAccess::CHANGE_CONFIG) {
         Ok(svc) => {
             svc.set_description(SERVICE_DESC).ok();
-            println!("✓ Service '{SERVICE_NAME}' суулгагдлаа.");
-            println!("  Эхлүүлэх: net start {SERVICE_NAME}");
+            println!("Service '{SERVICE_NAME}' amjilttai uuslee.");
+            println!("  Ehluuleh: net start {SERVICE_NAME}");
         }
-        Err(e) => { eprintln!("✗ Суулгахад алдаа: {e}"); std::process::exit(1); }
+        Err(e) => { eprintln!("Uusgehed aldaa: {e}"); std::process::exit(1); }
     }
 }
 
 fn uninstall_service() {
     let manager = ServiceManager::local_computer(
         None::<&str>, ServiceManagerAccess::CONNECT,
-    ).expect("SCM нээхэд алдаа");
+    ).expect("SCM handah bolomjgui");
 
     let svc = manager.open_service(
         SERVICE_NAME, ServiceAccess::DELETE | ServiceAccess::STOP,
-    ).expect("Service олдсонгүй");
+    ).expect("Service oldsongui");
 
     let _ = svc.stop();
     std::thread::sleep(Duration::from_secs(2));
 
     match svc.delete() {
-        Ok(_)  => println!("✓ Service '{SERVICE_NAME}' устгагдлаа."),
-        Err(e) => { eprintln!("✗ Устгахад алдаа: {e}"); std::process::exit(1); }
+        Ok(_)  => println!("Service '{SERVICE_NAME}' ustgagdlaa."),
+        Err(e) => { eprintln!("Ustgahad aldaa: {e}"); std::process::exit(1); }
     }
 }
 
@@ -275,6 +289,9 @@ fn init_logging() -> Result<()> {
                 .format(fmt)
                 .chain(std::io::stdout()),
         )
+        .chain(fern::Output::call(|record| {
+            crate::log_buffer::push_log(record.level().as_str(), &format!("{}", record.args()));
+        }))
         .apply()?;
 
     Ok(())

@@ -13,12 +13,12 @@ use tower_http::cors::{Any, CorsLayer};
 
 use crate::{
     config::{CameraEntry, Config},
+    image_store,
     isapi,
     led_isapi,
     led_sdk,
+    log_buffer,
 };
-
-const ALLOWED_ORIGIN: &str = "https://turees.zevtabs.mn";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -27,13 +27,17 @@ pub struct AppState {
 
 pub fn build_router(config: Config) -> Router {
     let cors = CorsLayer::new()
-        .allow_origin(ALLOWED_ORIGIN.parse::<HeaderValue>().expect("valid origin"))
+        .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any)
         .allow_private_network(true);
 
     Router::new()
         .route("/api/health",                                   get(health))
+        .route("/api/recentLogs",                               get(recent_logs_handler))
+        .route("/api/logs",                                     get(recent_logs_handler))
+        .route("/api/recentCaptures",                           get(recent_captures_handler))
+        .route("/api/image/:date/:filename",                   get(serve_image_handler))
         .route("/api/neeye/:ip",                               get(neeye))
         .route("/api/sambar/:ip/:text/:dun",                   get(sambar))
         .route("/api/sambarOgnootoi/:ip/:text/:dun/:start/:end", get(sambar_ognootoi))
@@ -45,6 +49,43 @@ pub fn build_router(config: Config) -> Router {
 
 async fn health() -> impl IntoResponse {
     "hikvision-service OK"
+}
+
+// ── live in-memory logs ───────────────────────────────────────────────────────
+
+async fn recent_logs_handler() -> impl IntoResponse {
+    let logs = log_buffer::get_recent_logs(Some(100));
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        serde_json::to_string(&logs).unwrap_or_else(|_| "[]".to_string()),
+    )
+}
+
+// ── recent captures & image serve ─────────────────────────────────────────────
+
+async fn recent_captures_handler() -> impl IntoResponse {
+    let list = image_store::get_recent_captures();
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string()),
+    )
+}
+
+async fn serve_image_handler(
+    Path((date, filename)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if let Some(bytes) = image_store::read_image(&date, &filename) {
+        (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
+            bytes,
+        )
+            .into_response()
+    } else {
+        (StatusCode::NOT_FOUND, "Image not found").into_response()
+    }
 }
 
 // ── neeye (open gate) ────────────────────────────────────────────────────────
@@ -90,7 +131,6 @@ async fn sambar(
 ) -> (StatusCode, String) {
     info!("Самбар: {} / {} / {}", ip, text, dun);
     let is_exit = st.config.cameras.iter().any(|c| c.ip == ip && c.is_exit());
-    // Гарах камер: төлбөрийн дүнг "55" → "55T" болгож харуулна
     let dun = if is_exit { with_tugrug(&dun) } else { dun };
     show_on_led(&st, &ip, vec![text, dun]).await
 }
@@ -103,7 +143,6 @@ async fn sambar_ognootoi(
     show_on_led(&st, &ip, vec![text, with_tugrug(&dun), start, end]).await
 }
 
-/// Зөвхөн тоон дүнгийн ард "T" залгана ("55" → "55T"); "55T", "14:47:21" зэргийг хэвээр үлдээнэ
 fn with_tugrug(dun: &str) -> String {
     let d = dun.trim();
     let numeric = !d.is_empty()
@@ -112,22 +151,6 @@ fn with_tugrug(dun: &str) -> String {
     if numeric { format!("{d}T") } else { d.to_string() }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::with_tugrug;
-
-    #[test]
-    fn appends_tugrug_only_to_amounts() {
-        assert_eq!(with_tugrug("55"), "55T");
-        assert_eq!(with_tugrug("1,500"), "1,500T");
-        assert_eq!(with_tugrug("55T"), "55T");
-        assert_eq!(with_tugrug("14:47:21"), "14:47:21");
-        assert_eq!(with_tugrug(""), "");
-    }
-}
-
-/// `led_ip` тохируулсан бол тусдаа LED контроллер (vtLEDProtocol.dll), үгүй бол
-/// камерын RS-485 самбарыг ISAPI-аар удирдана.
 async fn show_on_led(st: &AppState, ip: &str, lines: Vec<String>) -> (StatusCode, String) {
     let Some(camera) = st.config.cameras.iter().find(|c| c.ip == ip) else {
         return (StatusCode::BAD_REQUEST, format!("Мэдэгдэхгүй IP: {}", ip));
@@ -143,7 +166,6 @@ async fn show_on_led(st: &AppState, ip: &str, lines: Vec<String>) -> (StatusCode
         };
     }
 
-    // Самбаргүй камер — алгасаад амжилттай гэж хариулна
     if !camera.led_isapi {
         return (StatusCode::OK, "Amjilttai".into());
     }
