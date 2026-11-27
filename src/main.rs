@@ -25,6 +25,7 @@ pub mod log_buffer;
 pub mod notifier;
 mod plate_listener;
 mod plate_service;
+mod tunnel;
 
 const SERVICE_NAME:    &str = "zevHikvision";
 const SERVICE_DISPLAY: &str = "zevHikvision";
@@ -126,7 +127,10 @@ async fn run_app(cfg: config::Config) -> Result<()> {
     info!("{} camera tohirlogdson", cfg.cameras.len());
 
     led_isapi::set_scroll_chars(cfg.sambar_scroll_chars);
-    image_store::start_retention_cleaner(Some(3));
+    image_store::start_retention_cleaner(cfg.image_retention_days);
+
+    // Зураг дамжуулах tunnel: админ зургийг энэ компьютерээс шууд харна
+    tokio::spawn(tunnel::run_tunnel(cfg.server.clone()));
 
     let (tx, rx) = mpsc::channel::<plate_service::PlateEvent>(200);
 

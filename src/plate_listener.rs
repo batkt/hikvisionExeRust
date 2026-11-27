@@ -232,23 +232,31 @@ async fn emit_plate(
         .join("-");
     info!("{}: дугаар={} RAW={}", camera_ip, plate, hex);
 
-    // Try snapshot from camera if camera entry is available
-    let image_bytes = if let Some(cam) = camera {
-        match crate::isapi::request_bytes(cam, "/ISAPI/Streaming/channels/101/picture").await {
-            Ok(b) => Some(b),
-            Err(_) => crate::isapi::request_bytes(cam, "/ISAPI/Streaming/channels/1/picture").await.ok(),
-        }
-    } else {
-        None
-    };
-
-    let image_path = if let Some(bytes) = image_bytes {
-        crate::image_store::save_plate_image(&plate, camera_ip, "hikvision", &bytes)
-            .ok()
-            .map(|r| r.relative_path)
-    } else {
-        None
-    };
+    // Хаалгыг snapshot хүлээлгэхгүй: зургийн замыг урьдчилан гаргаж event-ийг
+    // шууд илгээнэ, snapshot-ыг арын task татаж яг тэр замд хадгална.
+    let image_path = camera.map(|cam| {
+        let rel = crate::image_store::plan_plate_image_path(&plate, camera_ip);
+        let (cam, rel_c, plate_c, ip_c) = (cam.clone(), rel.clone(), plate.clone(), camera_ip.to_string());
+        tokio::spawn(async move {
+            let bytes = match crate::isapi::request_bytes(&cam, "/ISAPI/Streaming/channels/101/picture").await {
+                Ok(b) => Some(b),
+                Err(_) => crate::isapi::request_bytes(&cam, "/ISAPI/Streaming/channels/1/picture").await.ok(),
+            };
+            match bytes {
+                Some(b) => {
+                    // Шахалт CPU ашигладаг тул async thread-ийг хаахгүй
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(e) = crate::image_store::save_plate_image_at(&rel_c, &plate_c, &ip_c, "hikvision", &b) {
+                            warn!("{ip_c}: зураг хадгалж чадсангүй: {e}");
+                        }
+                    })
+                    .await;
+                }
+                None => warn!("{ip_c}: snapshot авч чадсангүй ({plate_c})"),
+            }
+        });
+        rel
+    });
 
     tx.send(PlateEvent {
         plate,

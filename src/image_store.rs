@@ -3,7 +3,7 @@
 //! 1. Saves captured JPEG images to disk under a structured directory:
 //!    `<root>/<YYYY-MM-DD>/<HHmmss>_<plate>_<camera_ip>.jpg`
 //! 2. Keeps a 10-record rolling memory ring buffer of recent captures for instant API queries.
-//! 3. Runs an automated background retention cleaner.
+//! 3. Runs an automated background retention cleaner (30 days by default).
 
 use chrono::{Duration as ChronoDuration, Local, NaiveDate};
 use log::{error, info, warn};
@@ -15,8 +15,45 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-const DEFAULT_RETENTION_DAYS: u64 = 3;
+/// Зураг энэ компьютер дээр л хадгалагдана (серверт биш) — админ tunnel-ээр харна.
+const DEFAULT_RETENTION_DAYS: u64 = 30;
 const MAX_RECENT_CAPTURES: usize = 10;
+
+/// Үүнээс том зургийг шахна.
+pub const COMPRESS_ABOVE_BYTES: usize = 200 * 1024;
+/// Шахсан зургийн дээд өргөн (дугаар уншигдахуйц хэвээр).
+pub const MAX_IMAGE_WIDTH: u32 = 1280;
+const JPEG_QUALITY: u8 = 70;
+
+/// Том JPEG-ийг жижигрүүлж дахин кодлоно (~500 KB → ~100 KB). Алдаа гарвал эхийг буцаана.
+pub fn compress_jpeg(bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() <= COMPRESS_ABOVE_BYTES {
+        return bytes;
+    }
+    let img = match image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg) {
+        Ok(img) => img,
+        Err(e) => {
+            warn!("IMAGE COMPRESS | decode failed, keeping original: {e}");
+            return bytes;
+        }
+    };
+    let img = if img.width() > MAX_IMAGE_WIDTH {
+        let h = (img.height() as u64 * MAX_IMAGE_WIDTH as u64 / img.width() as u64).max(1) as u32;
+        img.resize_exact(MAX_IMAGE_WIDTH, h, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
+    match img.to_rgb8().write_with_encoder(encoder) {
+        Ok(_) if out.len() < bytes.len() => out,
+        Ok(_) => bytes,
+        Err(e) => {
+            warn!("IMAGE COMPRESS | encode failed, keeping original: {e}");
+            bytes
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,8 +102,33 @@ fn sanitize_for_filename(input: &str) -> String {
         .collect()
 }
 
+/// Зургийн файлын замыг урьдчилан гаргана: `YYYY-MM-DD/<HHmmss>_<plate>_<ip>.jpg`.
+/// Plate event-ийг snapshot хүлээлгүй шууд илгээж, зургийг дараа нь яг энэ замд бичнэ.
+pub fn plan_plate_image_path(plate: &str, camera_ip: &str) -> String {
+    let now = Local::now();
+    format!(
+        "{}/{}_{}_{}.jpg",
+        now.format("%Y-%m-%d"),
+        now.format("%H%M%S"),
+        sanitize_for_filename(plate),
+        sanitize_for_filename(camera_ip)
+    )
+}
+
 /// Saves raw JPEG image bytes for a captured plate.
 pub fn save_plate_image(
+    plate: &str,
+    camera_ip: &str,
+    brand: &str,
+    jpeg_bytes: &[u8],
+) -> anyhow::Result<ImageRecord> {
+    let rel = plan_plate_image_path(plate, camera_ip);
+    save_plate_image_at(&rel, plate, camera_ip, brand, jpeg_bytes)
+}
+
+/// `plan_plate_image_path`-аар гаргасан замд зургийг (шахаад) хадгална.
+pub fn save_plate_image_at(
+    relative_path: &str,
     plate: &str,
     camera_ip: &str,
     brand: &str,
@@ -80,22 +142,26 @@ pub fn save_plate_image(
         warn!("[{camera_ip}] Image payload does not start with JPEG SOI (FF D8)");
     }
 
+    // 30 хоног хадгалах тул ~500 KB-ийн эхийг ~100 KB болгож хадгална
+    let compressed = compress_jpeg(jpeg_bytes.to_vec());
+    let jpeg_bytes: &[u8] = &compressed;
+
     let now = Local::now();
-    let date_str = now.format("%Y-%m-%d").to_string();
-    let time_str = now.format("%H%M%S").to_string();
+    let Some((date_str, filename)) = relative_path.split_once('/') else {
+        anyhow::bail!("Invalid image path: {relative_path}");
+    };
+    if filename.contains(['/', '\\']) || filename.contains("..") || date_str.contains("..") {
+        anyhow::bail!("Invalid image path: {relative_path}");
+    }
 
     let root = get_image_root_dir();
-    let date_dir = root.join(&date_str);
+    let date_dir = root.join(date_str);
     fs::create_dir_all(&date_dir)?;
-
-    let clean_plate = sanitize_for_filename(plate);
-    let clean_ip = sanitize_for_filename(camera_ip);
-    let filename = format!("{time_str}_{clean_plate}_{clean_ip}.jpg");
-    let target_path = date_dir.join(&filename);
+    let target_path = date_dir.join(filename);
 
     fs::write(&target_path, jpeg_bytes)?;
 
-    let relative_path = format!("{date_str}/{filename}");
+    let relative_path = relative_path.to_string();
     let record = ImageRecord {
         plate: plate.to_string(),
         camera_ip: camera_ip.to_string(),

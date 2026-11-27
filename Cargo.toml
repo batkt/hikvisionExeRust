@@ -26,6 +26,8 @@ libloading  = "0.8"
 digest_auth    = "0.3"
 futures-util   = "0.3"
 windows-service = "0.7"
+image          = { version = "0.25", default-features = false, features = ["jpeg"] }
+rust_socketio  = { version = "0.4.4", features = ["async"] }
 
 [profile.release]
 opt-level = 3
